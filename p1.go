@@ -1,0 +1,415 @@
+// p1.go -- the file you edit for Project 1.
+//
+// The file has three parts, one for each part of the project.
+// Read project1-desc.pdf for what each part must do.
+//
+// Rules:
+//   - Do not change the names of the functions in this file.
+//   - Do not change the arguments they take or what they return.
+//   - Do not change the fields inside SeqConfig, LocalConfig, or
+//     DistConfig.
+//   - You may add your own helper functions and types anywhere.
+//   - Do not modify sealed.go or yours_test.go.
+//
+// After you finish a part, you can run it by hand:
+//   go run . -mode seq
+//   go run . -mode local -n 4
+//   go run . -mode worker -addr localhost:9001
+//   go run . -mode coord  -workers localhost:9001,localhost:9002
+
+package main
+
+import (
+	"flag"
+	"fmt"
+	"log"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+	"time"
+	"net"
+	"net/rpc"
+	"sync"
+	// You will need more packages as you go. Add them here when you need
+	// them. Likely: "encoding/gob", "errors", "net", "net/rpc", "sync",
+	// "sync/atomic".
+)
+
+/* Part 1 -- Sequential SGD (20 points). See project1-desc.pdf, Part 1. */
+
+// SeqConfig holds the inputs to RunSeq. Do not add or remove fields.
+type SeqConfig struct {
+	Seed      int64
+	Steps     int
+	BatchSize int
+	LR        float64
+
+	// OnStep may be set by the test code. If it is not nil, call it
+	// after every step with a fresh copy of the weights.
+	OnStep func(step int, w []float64)
+}
+
+// RunSeq trains for cfg.Steps steps and returns the final weights.
+func RunSeq(cfg SeqConfig) []float64 {
+	// Write your code here.
+	// See project1-desc.pdf, Part 1 for what this function must do.
+	w := Init(cfg.Seed)
+	b := NewBatcher(cfg.Seed, cfg.BatchSize)
+
+	for step := 0; step < cfg.Steps; step++ {
+		batch := b.Next(step)
+		g := Grad(w, batch)
+
+		for i := range w {
+			w[i] -= cfg.LR * g[i] / float64(cfg.BatchSize)
+		}
+
+		if cfg.OnStep != nil {
+			fresh := make([]float64, len(w))
+			copy(fresh, w)
+			cfg.OnStep(step, fresh)
+		}
+	}
+
+	return w
+}
+
+/* Part 2 -- Parallel local trainer (15 points). See project1-desc.pdf, Part 2. */
+
+// LocalConfig holds the inputs to RunLocal. NRanks must divide
+// BatchSize. Do not add or remove fields.
+type LocalConfig struct {
+	Seed      int64
+	Steps     int
+	BatchSize int
+	LR        float64
+	NRanks    int
+}
+
+// RunLocal trains using NRanks goroutines and returns the final weights.
+func RunLocal(cfg LocalConfig) []float64 {
+	// Write your code here.
+	// See project1-desc.pdf, Part 2. Sum partial gradients in rank order so
+	// two runs with the same input return the same result, bit for bit.
+	sliceSize := cfg.BatchSize / cfg.NRanks
+	toRoot := make([]chan []float64, cfg.NRanks)
+	fromRoot := make([]chan []float64, cfg.NRanks)
+
+	for r := range toRoot {
+		toRoot[r] = make(chan []float64)
+		fromRoot[r] = make(chan []float64)
+	}
+	done := make(chan []float64)
+
+	for r := 0; r < cfg.NRanks; r++ {
+		go func(r int) {
+			w := Init(cfg.Seed)
+			b := NewBatcher(cfg.Seed, cfg.BatchSize) 
+
+			for step := 0; step < cfg.Steps; step++ {
+				batch := b.Next(step)
+				mine := batch[r*sliceSize : (r+1)*sliceSize]
+				myGrad := Grad(w, mine)
+				var total []float64
+				
+				if r == 0 {
+					total = myGrad
+					for k := 1; k < cfg.NRanks; k++ {
+						g := <- toRoot[k]
+						for i := range total {
+							total[i] += g[i]
+						}
+					}
+					for k := 1; k < cfg.NRanks; k++ {
+						fromRoot[k] <- total
+					}
+				} else {
+					toRoot[r] <- myGrad
+					total = <- fromRoot[r]
+				}
+
+				for i := range w {
+					w[i] -= cfg.LR * total[i] / float64(cfg.BatchSize)
+				}
+			}
+			if r == 0 {
+				done <- w
+			}
+		}(r)
+	}
+	return <- done
+}
+
+/* Part 3 -- Coordinator and workers over RPC (65 points). */
+
+// Worker is the RPC service. You register it under the name "Worker"
+// so clients call "Worker.Grad" and "Worker.Ping".
+type Worker struct{}
+
+// Grad returns the summed gradient for one slice of a batch.
+func (Worker) Grad(args GradArgs, reply *GradReply) error {
+	// Write your code here.
+	// See project1-desc.pdf, Part 3.1.
+	if len(args.W) != D || len(args.Batch) == 0 {
+		return fmt.Errorf("bad request: len(W)=%d, len(Batch)=%d", len(args.W), len(args.Batch))
+	}
+	reply.Grad = Grad(args.W, args.Batch)
+	return nil
+}
+
+// Ping is a health check. Leave it as it is.
+func (Worker) Ping(_ PingArgs, reply *PingReply) error {
+	reply.OK = true
+	return nil
+}
+
+// RunWorker starts a worker on addr and returns its actual address
+// plus a stop function that shuts it down.
+func RunWorker(addr string) (actualAddr string, stop func(), err error) {
+	// Write your code here.
+	// See project1-desc.pdf, Part 3.1.
+	listener, err := net.Listen("tcp", addr)
+	if err != nil {
+		return "", nil, err
+	}
+
+	server := rpc.NewServer()
+
+	if err := server.RegisterName("Worker", new(Worker)); err != nil {
+		listener.Close()
+		return "", nil, err
+	}
+
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+
+			go server.ServeConn(conn)
+		}
+	}()
+
+	var once sync.Once
+
+	stop = func() {
+		once.Do(func() {
+			listener.Close()
+		})
+	}
+
+	return listener.Addr().String(), stop, nil
+}
+
+// DistConfig holds the inputs to RunCoordinator. Do not add or remove
+// fields.
+type DistConfig struct {
+	Seed      int64
+	Steps     int
+	BatchSize int
+	LR        float64
+	NSlices   int
+	Workers   []string
+	Timeout   time.Duration
+	OnStep    func(step int, w []float64)
+}
+
+//helpers
+//attemptResult is the outcome of one Worker.Grad call: the slice
+//gradient on success, or the RPC error on failure
+type attemptResult struct {
+	grad []float64
+	err error
+}
+
+//solveSlice returns the gradient for one slice, retrying until some
+//worker succeeds. It waits for a free worker from pool, sends a duplicate
+//to another worker if an attempt runs longer than timeout, and returns
+//the first successful reply. Late replies land in the buffered replies
+//channel and are ignored
+func solveSlice(clients []*rpc.Client, pool chan int, args GradArgs, timeout time.Duration) []float64 {
+	replies := make(chan attemptResult, len(clients))
+	inFlight := 0 //attempts running for this slice
+	needOne := true //start another attempt?
+	var timer <- chan time.Time
+
+	for {
+		if needOne {
+			select {
+			case k := <- pool: //fot a free worker
+				go attempt(clients[k], k, args, pool, replies)
+				inFlight++
+				needOne = false
+				timer = time.After(timeout)
+			
+			case r := <- replies: //an earlier attempt finished
+				if r.err == nil {
+					return r.grad
+				}
+				inFlight--
+				if inFlight == 0 {
+					needOne = true
+				}
+			}
+		} else {
+			select {
+			case r := <- replies:
+				if r.err == nil {
+					return r.grad
+				}
+				inFlight--
+				if inFlight == 0 {
+					needOne = true
+				}
+			case <- timer:
+				needOne = true
+			}
+		}
+	}
+}
+
+//attempt sends one Worker.Grad call to worker k and reports the outcome
+//on replies. On success, k goes back into pool. On error, k is left out
+//of pool, which drops it from the coordinator
+func attempt(client *rpc.Client, k int, args GradArgs, pool chan int, replies chan attemptResult) {
+	var reply GradReply
+	
+	err := client.Call("Worker.Grad", args, &reply)
+	if err == nil {
+		pool <- k
+	}
+
+	replies <- attemptResult{grad: reply.Grad, err: err}
+}
+
+// RunCoordinator drives training end to end and returns the final
+// weights.
+func RunCoordinator(cfg DistConfig) []float64 {
+	// Write your code here.
+	// See project1-desc.pdf, Part 3.2 and Part 3.3.
+	// You are free to add helper types and helper functions.
+	var clients []*rpc.Client
+	
+	for _, addr := range cfg.Workers {
+		client, err := rpc.Dial("tcp", addr)
+		if err != nil {
+			fmt.Println("Failed to connect:", addr, err)
+			continue
+		}
+		clients = append(clients, client)
+	}
+
+	w := Init(cfg.Seed)
+	b := NewBatcher(cfg.Seed, cfg.BatchSize)
+	sliceSize := cfg.BatchSize / cfg.NSlices
+	
+	if len(clients) == 0 {
+		return w
+	}
+
+	pool := make(chan int, len(clients))
+
+	for k := range clients {
+		pool <- k
+	}
+
+	for step := 0; step < cfg.Steps; step++ {
+		batch := b.Next(step)
+		snapshot := make([]float64, len(w))
+		results := make([][]float64, cfg.NSlices)
+		copy(snapshot, w)
+		
+		var wg sync.WaitGroup
+
+		for i := 0; i < cfg.NSlices; i++ {
+			wg.Add(1)
+			go func(i int) {
+				defer wg.Done()
+				mySlice := batch[i*sliceSize : (i+1)*sliceSize]
+				args := GradArgs{Step: step, SliceIndex: i, W: snapshot, Batch: mySlice}
+				results[i] = solveSlice(clients, pool, args, cfg.Timeout)
+			}(i)
+		
+		}
+
+		wg.Wait()
+
+		full := make([]float64, len(results[0]))
+		copy(full, results[0])
+		for i := 1; i < cfg.NSlices; i++ {
+			for j := range full {
+				full[j] += results[i][j]
+			}
+		}
+
+		for j := range w {
+			w[j] -= cfg.LR * full[j] / float64(cfg.BatchSize)
+		}
+
+		if cfg.OnStep != nil {
+			fresh := make([]float64, len(w))
+			copy(fresh, w)
+			cfg.OnStep(step, fresh)
+		}
+	}
+	
+	for _, c:= range clients {
+		c.Close()
+	}
+	
+	return w
+}
+
+/* main -- one binary, four modes. Leave this as it is. */
+
+func main() {
+	mode := flag.String("mode", "", "seq | local | worker | coord")
+	seed := flag.Int64("seed", 2026, "seed")
+	steps := flag.Int("steps", 300, "training steps")
+	bs := flag.Int("bs", 64, "batch size")
+	lr := flag.Float64("lr", 0.02, "learning rate")
+	n := flag.Int("n", 4, "number of ranks (local) or slices (coord)")
+	addr := flag.String("addr", "localhost:0", "worker listen address")
+	workers := flag.String("workers", "", "comma-separated host:port list (coord)")
+	timeout := flag.Duration("timeout", 500*time.Millisecond, "per-attempt timeout")
+	flag.Parse()
+
+	switch *mode {
+	case "seq":
+		eval := NewBatcher(*seed, 1024).Next(0)
+		w := RunSeq(SeqConfig{Seed: *seed, Steps: *steps, BatchSize: *bs, LR: *lr})
+		fmt.Printf("final loss = %.6f\n", Loss(w, eval))
+	case "local":
+		eval := NewBatcher(*seed, 1024).Next(0)
+		w := RunLocal(LocalConfig{Seed: *seed, Steps: *steps,
+			BatchSize: *bs, LR: *lr, NRanks: *n})
+		fmt.Printf("final loss = %.6f  (%d ranks)\n", Loss(w, eval), *n)
+	case "worker":
+		actual, stop, err := RunWorker(*addr)
+		if err != nil {
+			log.Fatalf("worker start: %v", err)
+		}
+		fmt.Printf("worker listening on %s\n", actual)
+		sig := make(chan os.Signal, 1)
+		signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
+		<-sig
+		stop()
+	case "coord":
+		if *workers == "" {
+			log.Fatal("coord: provide -workers")
+		}
+		addrs := strings.Split(*workers, ",")
+		eval := NewBatcher(*seed, 1024).Next(0)
+		w := RunCoordinator(DistConfig{
+			Seed: *seed, Steps: *steps, BatchSize: *bs, LR: *lr,
+			NSlices: *n, Workers: addrs, Timeout: *timeout,
+		})
+		fmt.Printf("final loss = %.6f\n", Loss(w, eval))
+	default:
+		fmt.Fprintln(os.Stderr, "usage: p1 -mode {seq|local|worker|coord} [flags]")
+		flag.PrintDefaults()
+		os.Exit(2)
+	}
+}
